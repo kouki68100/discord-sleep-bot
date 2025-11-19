@@ -1,127 +1,175 @@
+import discord
+from discord.ext import commands, tasks
+from discord import app_commands
 import os
 import json
-import discord
-from discord.ext import tasks, commands
-from discord import app_commands
 from datetime import datetime, timedelta
+from dotenv import load_dotenv
 
-TOKEN = os.getenv("DISCORD_TOKEN")
-TARGET_CHANNEL_ID = int(os.getenv("TARGET_CHANNEL_ID"))
+load_dotenv()
 
-CONFIG_FILE = "config.json"
+TOKEN = os.getenv("TOKEN")
+GUILD_ID = int(os.getenv("GUILD_ID"))
 
-# --------------------------------------------------
-# 設定ファイルの読み込み / 保存
-# --------------------------------------------------
-def load_config():
-    if not os.path.exists(CONFIG_FILE):
-        default = {
-            "mode": "disconnect",     # or "timeout"
-            "timeout_seconds": 300,
-            "hour": 2,
-            "minute": 0
-        }
-        save_config(default)
-        return default
-    with open(CONFIG_FILE, "r") as f:
+intents = discord.Intents.all()
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+SETTINGS_FILE = "settings.json"
+
+# -----------------------
+# 設定の読み書き
+# -----------------------
+
+default_settings = {
+    "mode": "all",
+    "target_channel": None,
+    "excluded_channels": [],
+    "kick_action": "kick",
+    "timeout_minutes": 10,
+    "target_time": "02:00"
+}
+
+def load_settings():
+    if not os.path.exists(SETTINGS_FILE):
+        save_settings(default_settings)
+    with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
         return json.load(f)
 
-def save_config(data):
-    with open(CONFIG_FILE, "w") as f:
-        json.dump(data, f, indent=4)
+def save_settings(data):
+    with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=4, ensure_ascii=False)
 
-config = load_config()
+settings = load_settings()
 
-# --------------------------------------------------
-# Bot 本体
-# --------------------------------------------------
-intents = discord.Intents.default()
-intents.members = True
 
-bot = commands.Bot(command_prefix="!", intents=intents)
+# -----------------------
+# Bot準備
+# -----------------------
 
 @bot.event
 async def on_ready():
-    await bot.tree.sync()
     print(f"Logged in as {bot.user}")
-    check_task.start()
+    try:
+        synced = await bot.tree.sync()
+        print(f"Slash commands synced: {len(synced)}")
+    except Exception as e:
+        print(e)
 
-# --------------------------------------------------
-# Slash Commands
-# --------------------------------------------------
+    check_vc_time.start()
 
-# /setmode
-@bot.tree.command(name="setmode", description="キック方法を設定（disconnect / timeout）")
-@app_commands.describe(
-    mode="disconnect = VC切断 / timeout = 一定時間ミュート",
-    timeout_seconds="timeoutモードの場合の秒数（任意）"
-)
-async def setmode(interaction: discord.Interaction, mode: str, timeout_seconds: int = 300):
-    mode = mode.lower()
-    if mode not in ["disconnect", "timeout"]:
-        await interaction.response.send_message("mode は 'disconnect' か 'timeout' を指定してください。", ephemeral=True)
-        return
 
-    config["mode"] = mode
-    config["timeout_seconds"] = timeout_seconds
-    save_config(config)
+# -----------------------
+# Slash commands
+# -----------------------
 
-    await interaction.response.send_message(
-        f"モードを **{mode}** に設定しました。\n"
-        f"タイムアウト秒数: {timeout_seconds}s"
-    )
+@bot.tree.command(name="vc-mode", description="VC対象モードを設定（all/single/except）")
+async def vc_mode(interaction: discord.Interaction, mode: str):
+    if mode not in ["all", "single", "except"]:
+        return await interaction.response.send_message("all / single / except のみ選べます", ephemeral=True)
 
-# /settime
-@bot.tree.command(name="settime", description="キック時刻を設定")
-async def settime(interaction: discord.Interaction, hour: int, minute: int):
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        await interaction.response.send_message("正しい時刻を指定してください。", ephemeral=True)
-        return
+    settings["mode"] = mode
+    save_settings(settings)
+    await interaction.response.send_message(f"モードを `{mode}` に変更しました。")
 
-    config["hour"] = hour
-    config["minute"] = minute
-    save_config(config)
 
-    await interaction.response.send_message(
-        f"キック時刻を **{hour:02d}:{minute:02d}** に設定しました。"
-    )
+@bot.tree.command(name="vc-set-channel", description="singleモード時の対象VCを設定")
+async def vc_set_channel(interaction: discord.Interaction, channel: discord.VoiceChannel):
+    settings["target_channel"] = channel.id
+    save_settings(settings)
+    await interaction.response.send_message(f"対象VCを `{channel.name}` に設定しました。")
 
-# /status
-@bot.tree.command(name="status", description="現在の設定を表示")
-async def status(interaction: discord.Interaction):
+
+@bot.tree.command(name="vc-exclude", description="除外VCを追加または削除")
+async def vc_exclude(interaction: discord.Interaction, action: str, channel: discord.VoiceChannel):
+    if action == "add":
+        if channel.id not in settings["excluded_channels"]:
+            settings["excluded_channels"].append(channel.id)
+            save_settings(settings)
+        msg = f"`{channel.name}` を除外に追加しました。"
+    elif action == "remove":
+        if channel.id in settings["excluded_channels"]:
+            settings["excluded_channels"].remove(channel.id)
+            save_settings(settings)
+        msg = f"`{channel.name}` を除外から削除しました。"
+    else:
+        msg = "action は add / remove のみです。"
+
+    await interaction.response.send_message(msg)
+
+
+@bot.tree.command(name="vc-action", description="蹴るかタイムアウトするか設定")
+async def vc_action(interaction: discord.Interaction, action: str, timeout_minutes: int = 10):
+    if action not in ["kick", "timeout"]:
+        return await interaction.response.send_message("kick か timeout を選んでください。", ephemeral=True)
+
+    settings["kick_action"] = action
+    settings["timeout_minutes"] = timeout_minutes
+    save_settings(settings)
+
+    await interaction.response.send_message(f"行動を `{action}` に設定しました。")
+
+
+@bot.tree.command(name="vc-time", description="実行時刻を設定（例: 02:00）")
+async def vc_time(interaction: discord.Interaction, time: str):
+    settings["target_time"] = time
+    save_settings(settings)
+    await interaction.response.send_message(f"時刻を `{time}` に設定しました。")
+
+
+@bot.tree.command(name="vc-status", description="現在の設定を表示")
+async def vc_status(interaction: discord.Interaction):
     msg = (
-        f"📌 **現在の設定**\n"
-        f"- モード: **{config['mode']}**\n"
-        f"- タイムアウト秒数: **{config['timeout_seconds']} 秒**\n"
-        f"- キック時刻: **{config['hour']:02d}:{config['minute']:02d}**\n"
+        f"**VC掃除設定**\n"
+        f"- モード: {settings['mode']}\n"
+        f"- 対象VC(single時): {settings['target_channel']}\n"
+        f"- 除外VC: {settings['excluded_channels']}\n"
+        f"- 行動: {settings['kick_action']}\n"
+        f"- timeout分: {settings['timeout_minutes']}\n"
+        f"- 実行時刻: {settings['target_time']}\n"
     )
     await interaction.response.send_message(msg)
 
-# --------------------------------------------------
-# 自動チェックタスク
-# --------------------------------------------------
+
+# -----------------------
+# 定期処理（毎分チェック）
+# -----------------------
+
 @tasks.loop(minutes=1)
-async def check_task():
-    now = datetime.now().time()
-    if now.hour == config["hour"] and now.minute == config["minute"]:
-        channel = bot.get_channel(TARGET_CHANNEL_ID)
+async def check_vc_time():
+    now = datetime.now().strftime("%H:%M")
+    if now != settings["target_time"]:
+        return
 
-        if not isinstance(channel, discord.VoiceChannel):
-            print("VCが見つからない")
-            return
+    guild = bot.get_guild(GUILD_ID)
+    if guild is None:
+        return
 
-        # VC内メンバーに対して処理
-        for member in channel.members:
-            if config["mode"] == "disconnect":
-                await member.move_to(None)
+    # 対象VC一覧
+    if settings["mode"] == "all":
+        target_vcs = guild.voice_channels
 
-            elif config["mode"] == "timeout":
-                expire = discord.utils.utcnow() + timedelta(seconds=config["timeout_seconds"])
-                try:
-                    await member.edit(timed_out_until=expire)
-                except:
-                    pass
+    elif settings["mode"] == "single":
+        vc = guild.get_channel(settings["target_channel"])
+        target_vcs = [vc] if vc else []
 
-        print("処理完了")
+    elif settings["mode"] == "except":
+        target_vcs = [vc for vc in guild.voice_channels if vc.id not in settings["excluded_channels"]]
+
+    # メンバー処理
+    for vc in target_vcs:
+        for member in vc.members:
+            try:
+                if settings["kick_action"] == "kick":
+                    await member.move_to(None)
+                elif settings["kick_action"] == "timeout":
+                    until = datetime.utcnow() + timedelta(minutes=settings["timeout_minutes"])
+                    await member.timeout(until, reason="夜更かし防止")
+            except Exception as e:
+                print(f"Error with {member}: {e}")
+
+
+# -----------------------
+# Bot起動
+# -----------------------
 
 bot.run(TOKEN)
